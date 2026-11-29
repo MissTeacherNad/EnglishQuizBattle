@@ -77,6 +77,7 @@ function persistLibrary() {
 async function openTeacher() {
   if (teacherBusy) return;
   teacherBusy=true;
+  let step = "Connexion Google";
   try {
     await authPromise;
     if (!teacher) {
@@ -85,7 +86,15 @@ async function openTeacher() {
       provider.setCustomParameters({prompt:'select_account'});
       const result=await auth.signInWithPopup(provider);
       user=result.user;
+      step = "Vérification du jeton Google";
+      const token = await user.getIdTokenResult(true);
+      if (token.signInProvider !== 'google.com') throw new Error('Le fournisseur du jeton n’est pas Google.');
+      // Reconnect RTDB after the authentication identity has changed.
+      db.goOffline();
+      db.goOnline();
+      step = "Autorisation professeur (teachers)";
       if ((await db.ref('teachers/'+user.uid).get()).val()!==true) throw new Error('Compte professeur non autorisé.');
+      step = 'Lecture de la bibliothèque (library)';
       const saved=(await db.ref('library/entriesJson').get()).val();
       library=saved===null?[]:JSON.parse(saved);
       if (!Array.isArray(library)) throw new Error('Bibliothèque incompatible.');
@@ -95,7 +104,7 @@ async function openTeacher() {
   } catch(err) {
     teacher=false; library=[]; quiz=clone(DEFAULT_QUIZ); activeQuizId=null;
     try { await auth.signOut(); user=(await auth.signInAnonymously()).user; } catch (_) {}
-    toast(friendlyError(err));
+    toast(step + " : " + friendlyError(err));
   } finally {teacherBusy=false;}
 }
 async function logoutTeacher() {
