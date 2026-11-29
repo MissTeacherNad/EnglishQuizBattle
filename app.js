@@ -5,22 +5,7 @@
 */
 'use strict';
 
-const DEFAULT_QUIZ = {
-  title: 'Family Vocabulary · 6e',
-  duration: 20,
-  questions: [
-    { text: 'Comment dit-on « une tante » en anglais ?', options: ['An aunt', 'An uncle', 'A niece', 'A cousin'], correct: 0 },
-    { text: 'Comment dit-on « un neveu » en anglais ?', options: ['A son', 'A grandson', 'A nephew', 'A brother'], correct: 2 },
-    { text: 'Comment dit-on « une fille » (de ses parents) en anglais ?', options: ['A sister', 'A daughter', 'A mother', 'A niece'], correct: 1 },
-    { text: 'Comment dit-on « un oncle » en anglais ?', options: ['A grandfather', 'A father', 'A cousin', 'An uncle'], correct: 3 },
-    { text: 'Comment dit-on « les grands-parents » en anglais ?', options: ['Parents', 'Grandparents', 'Grandchildren', 'Relatives'], correct: 1 },
-    { text: 'Comment dit-on « une nièce » en anglais ?', options: ['A niece', 'A granddaughter', 'An aunt', 'A daughter'], correct: 0 },
-    { text: 'Comment dit-on « un fils » en anglais ?', options: ['A husband', 'A brother', 'A son', 'A father'], correct: 2 },
-    { text: 'Comment dit-on « une épouse » en anglais ?', options: ['A mother', 'An aunt', 'A sister', 'A wife'], correct: 3 },
-    { text: 'Comment dit-on « un frère » en anglais ?', options: ['A nephew', 'A brother', 'An uncle', 'A cousin'], correct: 1 },
-    { text: 'Comment dit-on « un mari » en anglais ?', options: ['A father', 'A grandfather', 'A husband', 'A son'], correct: 2 }
-  ]
-};
+const DEFAULT_QUIZ = {title:'Nouveau quiz',duration:20,questions:[{text:'',options:['','','',''],correct:0}]};
 
 const STORAGE_QUIZ = 'englishQuizBattleQuizV1';
 const STORAGE_ROOM = 'englishQuizBattleRoomV1';
@@ -28,7 +13,7 @@ const STORAGE_LIBRARY = 'englishQuizBattleLibraryV2';
 const LEVELS = ['6ème','5ème','4ème','3ème','2nde','1ère'];
 const CATEGORIES = ['Vocabulaire','Grammaire','Culture'];
 const DEFAULT_ENTRIES = window.QB_STARTER_QUIZZES || [];
-let library = loadLibrary(), activeQuizId = null, libraryLevel = 'Tous', libraryCategory = 'Tous';
+let library = [], activeQuizId = null, libraryLevel = 'Tous', libraryCategory = 'Tous';
 const letters = ['A', 'B', 'C', 'D'];
 const icons = ['▲', '◆', '●', '■'];
 const $app = document.getElementById('app');
@@ -38,8 +23,8 @@ let online = false, offsetMs = 0;
 let role = queryJoinCode() ? 'joining' : 'home', roomCode = '', meta = null;
 let people = {}, rounds = {}, scores = {}, submissionsCount = 0;
 let ownAnswer = null, joining = false, submitting = false, busy = false;
-let quiz = loadQuiz(), sessionQuiz = null, myName = '';
-if (!library.length) library = [makeEntry(quiz,'6ème','Vocabulaire','Famille','')];
+let quiz = clone(DEFAULT_QUIZ), sessionQuiz = null, myName = '';
+let teacher = false, teacherBusy = false, saveQueue = Promise.resolve();
 let subscriptions = [], unsubscribeRound = null, answerSubscribedKey = null;
 let toastTimeout = null;
 
@@ -59,7 +44,7 @@ function friendlyError(err) {
   return err.message || String(err);
 }
 function loadQuiz() { const stored = safeJson(localStorage.getItem(STORAGE_QUIZ)); return stored && validateQuiz(stored).length === 0 ? stored : clone(DEFAULT_QUIZ); }
-function saveQuiz() { try { localStorage.setItem(STORAGE_QUIZ, JSON.stringify(quiz)); } catch (err) { console.warn('Local storage unavailable', err); } }
+function saveQuiz() {}
 function validateQuiz(q) {
   const errors = [];
   if (!q || typeof q.title !== 'string' || !q.title.trim() || q.title.length > 80) errors.push('Donne un titre de 1 à 80 caractères.');
@@ -83,8 +68,39 @@ function loadLibrary() {
   return DEFAULT_ENTRIES.map(e=>makeEntry(e.quiz,e.level,e.category,e.theme,e.sequence));
 }
 function persistLibrary() {
-  try { localStorage.setItem(STORAGE_LIBRARY,JSON.stringify(library)); return true; }
-  catch(err) { console.error(err); toast('Stockage local plein ou indisponible. Exporte une sauvegarde de ta bibliothèque.'); return false; }
+  if (!teacher) return false;
+  const snapshot = JSON.stringify(library);
+  saveQueue = saveQueue.catch(()=>{}).then(()=>db.ref('library/entriesJson').set(snapshot));
+  saveQueue.catch(err=>toast('Sauvegarde Firebase échouée : '+friendlyError(err)));
+  return true;
+}
+async function openTeacher() {
+  if (teacherBusy) return;
+  teacherBusy=true;
+  try {
+    await authPromise;
+    if (!teacher) {
+      await auth.setPersistence(firebase.auth.Auth.Persistence.NONE);
+      const provider=new firebase.auth.GoogleAuthProvider();
+      provider.setCustomParameters({prompt:'select_account'});
+      const result=await auth.signInWithPopup(provider);
+      user=result.user;
+      if ((await db.ref('teachers/'+user.uid).get()).val()!==true) throw new Error('Compte professeur non autorisé.');
+      const saved=(await db.ref('library/entriesJson').get()).val();
+      library=saved===null?[]:JSON.parse(saved);
+      if (!Array.isArray(library)) throw new Error('Bibliothèque incompatible.');
+      teacher=true;
+    }
+    role='library'; render();
+  } catch(err) {
+    teacher=false; library=[]; quiz=clone(DEFAULT_QUIZ); activeQuizId=null;
+    try { await auth.signOut(); user=(await auth.signInAnonymously()).user; } catch (_) {}
+    toast(friendlyError(err));
+  } finally {teacherBusy=false;}
+}
+async function logoutTeacher() {
+  try { await saveQueue; await auth.signOut(); teacher=false; library=[]; quiz=clone(DEFAULT_QUIZ); activeQuizId=null; exitRoom(); user=(await auth.signInAnonymously()).user; render(); }
+  catch(err){toast(friendlyError(err));}
 }
 function saveActiveQuiz() {
   if (!activeQuizId) return;
@@ -105,8 +121,8 @@ function renderLibrary() {
   const list=library.filter(e=>(libraryLevel==='Tous'||e.level===libraryLevel)&&(libraryCategory==='Tous'||e.category===libraryCategory));
   const order={};LEVELS.forEach((l,i)=>order[l]=i);
   list.sort((a,b)=>order[a.level]-order[b.level]||a.category.localeCompare(b.category,'fr')||a.quiz.title.localeCompare(b.quiz.title,'fr'));
-  $app.innerHTML=`<div class="narrow"><div class="editor-head"><div><span class="kicker">Espace professeur</span><h1 class="big-title">Bibliothèque de quiz</h1><p class="muted">Choisis un quiz avant la partie, ou enrichis ta collection par niveau, thème et séquence.</p></div><div class="top-actions"><button class="btn soft small" data-action="home">← Accueil</button><button class="btn outline small" data-action="export-library">Sauvegarder la bibliothèque</button><label for="importLibrary" class="btn light small" style="cursor:pointer">Restaurer une sauvegarde</label><input id="importLibrary" type="file" accept="application/json,.json" class="file-input"></div></div>
-  <section class="panel"><div class="settings-grid"><div class="field"><label for="levelFilter">Niveau</label><select id="levelFilter"><option>Tous</option>${LEVELS.map(l=>`<option ${libraryLevel===l?'selected':''}>${l}</option>`).join('')}</select></div><div class="field"><label for="categoryFilter">Activité</label><select id="categoryFilter"><option>Tous</option>${CATEGORIES.map(c=>`<option ${libraryCategory===c?'selected':''}>${c}</option>`).join('')}</select></div></div><div class="row wrap spaced"><button class="btn primary small" data-action="new-quiz">＋ Nouveau quiz</button><label for="importFile" class="btn outline small" style="cursor:pointer">Importer un quiz JSON</label><input id="importFile" type="file" accept="application/json,.json" class="file-input"></div><p class="muted tiny">Les quiz personnels restent dans le navigateur de cet appareil. Exporte régulièrement une sauvegarde pour les retrouver sur un autre appareil.</p></section>
+  $app.innerHTML=`<div class="narrow"><div class="editor-head"><div><span class="kicker">Espace professeur</span><h1 class="big-title">Bibliothèque de quiz</h1><p class="muted">Choisis un quiz avant la partie, ou enrichis ta collection par niveau, thème et séquence.</p></div><div class="top-actions"><button class="btn soft small" data-action="logout">Déconnexion</button><button class="btn outline small" data-action="export-library">Sauvegarder la bibliothèque</button><label for="importLibrary" class="btn light small" style="cursor:pointer">Restaurer une sauvegarde</label><input id="importLibrary" type="file" accept="application/json,.json" class="file-input"></div></div>
+  <section class="panel"><div class="settings-grid"><div class="field"><label for="levelFilter">Niveau</label><select id="levelFilter"><option>Tous</option>${LEVELS.map(l=>`<option ${libraryLevel===l?'selected':''}>${l}</option>`).join('')}</select></div><div class="field"><label for="categoryFilter">Activité</label><select id="categoryFilter"><option>Tous</option>${CATEGORIES.map(c=>`<option ${libraryCategory===c?'selected':''}>${c}</option>`).join('')}</select></div></div><div class="row wrap spaced"><button class="btn primary small" data-action="new-quiz">＋ Nouveau quiz</button><label for="importFile" class="btn outline small" style="cursor:pointer">Importer un quiz JSON</label><input id="importFile" type="file" accept="application/json,.json" class="file-input"></div><p class="muted tiny">Bibliothèque privée Firebase. Exporte régulièrement une sauvegarde locale.</p></section>
   ${list.length?`<div class="quiz-catalog">${list.map(e=>`<section class="panel quiz-tile"><div class="row wrap between"><div><span class="pill">${esc(e.level)}</span> <span class="pill">${esc(e.category)}</span><h2>${esc(e.quiz.title)}</h2><p class="muted">${e.theme?'Thème : '+esc(e.theme):''}${e.theme&&e.sequence?' · ':''}${e.sequence?'Séquence : '+esc(e.sequence):''}</p><p class="tiny muted">${e.quiz.questions.length} questions · ${e.quiz.duration} s/question</p></div><div class="top-actions"><button class="btn primary small" data-action="pick-quiz" data-id="${esc(e.id)}">Choisir et préparer</button><button class="btn light small" data-action="edit-quiz" data-id="${esc(e.id)}">Modifier</button><button class="btn outline small" data-action="duplicate-quiz" data-id="${esc(e.id)}">Dupliquer</button><button class="btn danger small" data-action="remove-quiz" data-id="${esc(e.id)}">Supprimer</button></div></div></section>`).join('')}</div>`:'<section class="panel"><p>Aucun quiz pour ces filtres. Crée un quiz ou importe un questionnaire JSON.</p></section>'}</div>`;
 }
 function selectedEntry(){return library.find(e=>e.id===activeQuizId);}
@@ -123,10 +139,10 @@ function initFirebase() {
   try {
     firebase.initializeApp(config);
     auth = firebase.auth(); db = firebase.database();
-    authPromise = auth.signInAnonymously().then(result => { user = result.user; setStatus('Connecté', 'ok'); online = true; return user; }).catch(err => { setStatus('Connexion refusée', 'warn'); console.error(err); return null; });
+    authPromise = auth.setPersistence(firebase.auth.Auth.Persistence.NONE).then(()=>auth.signInAnonymously()).then(result => { user = result.user; setStatus('Connecté', 'ok'); online = true; return user; }).catch(err => { setStatus('Connexion refusée', 'warn'); console.error(err); return null; });
     db.ref('.info/connected').on('value', snap => { online = !!snap.val(); if (user) setStatus(online ? 'Connecté' : 'Hors ligne', online ? 'ok' : 'warn'); });
     db.ref('.info/serverTimeOffset').on('value', snap => { offsetMs = Number(snap.val()) || 0; });
-    authPromise.then(() => restoreTeacherSession());
+
   } catch (err) { console.error(err); setStatus('Erreur de configuration', 'warn'); }
 }
 async function ensureReady() {
@@ -202,6 +218,7 @@ function leaderBoard(limit = 30, highlightUid = null) {
 }
 function render() {
   if (role === 'home') return renderHome();
+  if (['editor','library','host'].includes(role) && !teacher) { role='home'; return renderHome(); }
   if (role === 'editor') return renderEditor();
   if (role === 'library') return renderLibrary();
   if (role === 'joining') return renderJoin();
@@ -210,7 +227,7 @@ function render() {
 }
 function renderHome() {
   const incoming = queryJoinCode();
-  $app.innerHTML = `<section class="spy-cover"><img src="SpySchool.webp" alt="English Quiz Battle V4 — illustration de dossier confidentiel avec loupe et Londres"><div class="cover-caption">MISSION BRIEFING · Choose your role below</div></section>
+  $app.innerHTML = `<section class="spy-cover"><img src="SpySchool.webp" alt="English Quiz Battle V6 — illustration de dossier confidentiel avec loupe et Londres"><div class="cover-caption">MISSION BRIEFING · Choose your role below</div></section>
   <div class="grid2"><section class="card"><div class="feature-icon">🎓</div><span class="kicker">Espace professeur</span><h2>Créer une partie</h2><p>Choisis un quiz par niveau, type ou thème, affiche le code de connexion et pilote les questions au tableau.</p><button class="btn primary wide" data-action="library">Choisir un quiz <span aria-hidden="true">→</span></button></section>
   <section class="card"><div class="feature-icon">⚡</div><span class="kicker">Espace élève</span><h2>Rejoindre la classe</h2><p>Entre le code affiché par le professeur et choisis un pseudonyme.</p><div class="field"><label for="homeCode">Code de la partie</label><input id="homeCode" inputmode="numeric" maxlength="6" placeholder="Ex. 123456" value="${esc(incoming)}"></div><button class="btn blue wide" data-action="go-join">Rejoindre <span aria-hidden="true">→</span></button></section></div>
   <p class="last-note">Aucune application à installer. Internet et la configuration Firebase sont nécessaires pour jouer sur plusieurs appareils.</p>`;
@@ -220,7 +237,7 @@ function renderEditor() {
   ${editorDetails()}<section class="panel"><div class="settings-grid"><div class="field"><label for="quizTitle">Titre du quiz</label><input id="quizTitle" data-quiz-field="title" value="${esc(quiz.title)}" maxlength="80"></div><div class="field"><label for="quizDuration">Temps par question</label><select id="quizDuration" data-quiz-field="duration">${[10,15,20,30,45,60].map(v => `<option value="${v}" ${Number(quiz.duration)===v?'selected':''}>${v} s</option>`).join('')}</select></div></div><div class="info-line spaced">Une bonne réponse rapporte 500 à 1 000 points selon la rapidité. La bonne réponse n'est révélée qu'à la fin du temps.</div></section>
   <div class="section-title"><strong>Questions (${quiz.questions.length})</strong><button class="btn light small" data-action="add-question">＋ Ajouter</button></div>
   ${quiz.questions.map((q,i) => `<section class="question-edit"><div class="row between"><h3>Question ${i+1}</h3><button class="btn danger small" data-action="delete-question" data-index="${i}" ${quiz.questions.length<=1?'disabled':''}>Supprimer</button></div><div class="field"><label for="question${i}">Intitulé</label><input id="question${i}" data-index="${i}" data-question-field="text" maxlength="260" value="${esc(q.text)}"></div><div class="answer-edit">${q.options.map((opt,j)=> `<div class="field"><label for="option${i}-${j}">Réponse ${letters[j]}</label><input id="option${i}-${j}" data-index="${i}" data-option="${j}" maxlength="130" value="${esc(opt)}"></div>`).join('')}</div><div class="field spaced"><label for="correct${i}">Bonne réponse</label><select id="correct${i}" data-index="${i}" data-question-field="correct">${letters.map((letter,j)=> `<option value="${j}" ${j===q.correct?'selected':''}>Réponse ${letter}</option>`).join('')}</select></div></section>`).join('')}
-  <div class="row wrap between spaced"><div class="muted tiny">Les modifications sont enregistrées dans la bibliothèque de cet appareil.</div><button class="btn primary" data-action="create">Créer la partie en direct →</button></div></div>`;
+  <div class="row wrap between spaced"><div class="muted tiny">Les modifications sont enregistrées dans la bibliothèque privée.</div><button class="btn primary" data-action="create">Créer la partie en direct →</button></div></div>`;
 }
 function renderJoin() {
   $app.innerHTML = `<div class="join-box"><section class="card center"><span class="kicker">Rejoins la partie</span><div class="display-icon">🎯</div><h1 class="big-title">Ready to play?</h1><p>Un code, un pseudonyme, et c'est parti.</p><div class="field" style="text-align:left"><label for="joinCode">Code à 6 chiffres</label><input id="joinCode" inputmode="numeric" maxlength="6" value="${esc(queryJoinCode())}" placeholder="123456" autocomplete="off"></div><div class="field" style="text-align:left"><label for="joinName">Ton pseudonyme</label><input id="joinName" maxlength="20" placeholder="Ex. BlueFox" autocomplete="nickname" value="${esc(myName)}"></div><button class="btn blue wide" data-action="join" ${joining?'disabled':''}>${joining ? 'Connexion…' : 'Entrer dans le jeu →'}</button><button class="btn soft wide" data-action="home">← Retour</button></section></div>`;
@@ -293,7 +310,7 @@ setInterval(() => {
 },250);
 
 async function createRoom() {
-  if (busy) return;
+  if (busy || !teacher) return;
   const errors=validateQuiz(quiz);
   if (errors.length) { toast(errors[0]); return; }
   busy=true;
@@ -310,14 +327,14 @@ async function createRoom() {
       } catch (err) { if (err.code!=='PERMISSION_DENIED') throw err; }
     }
     if (!created) throw new Error('Impossible de créer un code disponible. Réessaie.');
-    localStorage.setItem(STORAGE_ROOM,JSON.stringify({code:roomCode,quiz:sessionQuiz}));
+
     role='host'; connectRoom();
     toast('Salle créée. Partage le code avec tes élèves.');
   } catch(err) { toast(friendlyError(err)); }
   finally { busy=false; }
 }
 async function joinRoom() {
-  if (joining) return;
+  if (joining || teacher) return toast('Déconnecte le compte professeur avant de rejoindre une partie.');
   const code=(document.getElementById('joinCode')?.value||'').replace(/\D/g,'');
   const name=(document.getElementById('joinName')?.value||'').trim().replace(/\s+/g,' ');
   if (!/^\d{6}$/.test(code)) return toast('Saisis un code à six chiffres.');
@@ -441,7 +458,7 @@ async function importLibraryFile(file) {
   if(raw?.format!=='EnglishQuizBattleLibraryV2'||!Array.isArray(raw.entries))throw new Error('Ce fichier n’est pas une sauvegarde de bibliothèque compatible.');
   const incoming=raw.entries;
   if(incoming.length>500||incoming.some(e=>!LEVELS.includes(e.level)||!CATEGORIES.includes(e.category)||validateQuiz(e.quiz).length))throw new Error('Sauvegarde invalide ou trop volumineuse.');
-  if(!confirm('Remplacer la bibliothèque de cet appareil par celle de la sauvegarde ?'))return;
+  if(!confirm('Remplacer la bibliothèque privée par celle de la sauvegarde ?'))return;
   library=incoming.map(e=>makeEntry(e.quiz,e.level,e.category,e.theme,e.sequence));activeQuizId=null;persistLibrary();role='library';render();toast(incoming.length+' quiz restaurés.');
  }catch(err){toast('Import impossible : '+friendlyError(err));}
 }
@@ -449,12 +466,15 @@ async function importLibraryFile(file) {
 $app.addEventListener('click',async ev=>{
   const button=ev.target.closest('[data-action]');if(!button||button.disabled)return;
   const action=button.dataset.action;
+  if(action==='logout'){await logoutTeacher();return;}
+  if(action==='library'&&!teacher){await openTeacher();return;}
+  if(!teacher && !['go-join','home','join','answer'].includes(action))return;
   if(action==='editor'){role='library';render();}
   if(action==='library'){saveActiveQuiz();role='library';render();}
   if(action==='new-quiz'){const entry=makeEntry({title:'Nouveau quiz',duration:20,questions:[{text:'Nouvelle question',options:['Réponse A','Réponse B','Réponse C','Réponse D'],correct:0}]},libraryLevel==='Tous'?'6ème':libraryLevel,libraryCategory==='Tous'?'Vocabulaire':libraryCategory,'','');library.push(entry);persistLibrary();startEdit(entry.id);}
   if(action==='pick-quiz'||action==='edit-quiz') startEdit(button.dataset.id);
   if(action==='duplicate-quiz'){const old=library.find(e=>e.id===button.dataset.id);if(old){const copy=makeEntry(old.quiz,old.level,old.category,old.theme,old.sequence);copy.quiz.title+=' (copie)';library.push(copy);persistLibrary();startEdit(copy.id);}}
-  if(action==='remove-quiz'){const old=library.find(e=>e.id===button.dataset.id);if(old&&confirm('Supprimer « '+old.quiz.title+' » de cet appareil ?')){library=library.filter(e=>e.id!==old.id);persistLibrary();render();}}
+  if(action==='remove-quiz'){const old=library.find(e=>e.id===button.dataset.id);if(old&&confirm('Supprimer « '+old.quiz.title+' » privée ?')){library=library.filter(e=>e.id!==old.id);persistLibrary();render();}}
   if(action==='export-library'){downloadJson({format:'EnglishQuizBattleLibraryV2',entries:library},'SauvegardeEnglishQuizBattle.json');toast('Sauvegarde téléchargée.');}
   else if(action==='go-join'){const input=document.getElementById('homeCode');const code=(input?.value||'').replace(/\D/g,'');history.replaceState(null,'',baseLink()+(code?'?join='+encodeURIComponent(code):''));role='joining';render();}
   else if(action==='home'){exitRoom();history.replaceState(null,'',baseLink());}
@@ -486,6 +506,7 @@ $app.addEventListener('input',ev=>{
 });
 $app.addEventListener('change',ev=>{
   const t=ev.target;
+  if(!teacher)return;
   if(t.id==='importFile'){importQuiz(t.files?.[0]);return;}
   if(t.id==='importLibrary'){importLibraryFile(t.files?.[0]);return;}
   if(t.id==='levelFilter'){libraryLevel=t.value;render();return;}
